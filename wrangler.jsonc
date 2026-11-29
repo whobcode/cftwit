@@ -3,14 +3,16 @@
   "name": "cftwit",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-01",
-  // hwmnbn.me is added ahead of the game releasing its route on the same
-  // hostname. Routes take precedence over Custom Domains, so while shade-me
-  // still holds hwmnbn.me/* this changes nothing that is served — it only
-  // provisions the certificate, so the apex does not go dark in the gap
-  // between that route being removed and this domain coming up.
+  // The apex is taken as a route, not a Custom Domain. A Custom Domain refuses
+  // to be created over the hostname's existing A/AAAA records (code 100117),
+  // and deleting those would take the apex down while DNS and a certificate
+  // were re-provisioned. A route reuses the records that are already there, so
+  // this is a straight handoff from shade-me, which holds the apex the same way
+  // today. Two Workers cannot share one pattern, so shade-me must release it in
+  // the same window.
   "routes": [
     { "pattern": "cftwit.hwmnbn.me", "custom_domain": true },
-    { "pattern": "hwmnbn.me", "custom_domain": true }
+    { "pattern": "hwmnbn.me/*", "zone_name": "hwmnbn.me" }
   ],
   "assets": {
     "directory": "./public",
