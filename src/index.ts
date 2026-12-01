@@ -10,7 +10,7 @@ import { sendSignInLink } from "./mail";
 import { MEDIA_KEY_RE, sniffImage } from "./media";
 import { postNews } from "./news";
 import { canMessage, createTweet, MAX_TWEET_CHARS, setFollow, setLike, tweetLength } from "./social";
-import { createShadeUser, findShadeUserIdByEmail } from "./shade";
+import { createGameHandoff, createShadeUser, SHADE_HANDOFF_ENDPOINT } from "./shade";
 import { syncMembers } from "./sync";
 
 type User = { id: string; username: string; display_name: string; bio: string };
@@ -54,7 +54,7 @@ const TWEET_SELECT = `SELECT ${TWEET_COLUMNS} FROM tweets t JOIN users u ON u.id
 
 // ---------- helpers ----------
 
-type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429;
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 503;
 
 function fail(status: ErrorStatus, message: string): never {
   throw new HTTPException(status, { message });
@@ -204,24 +204,40 @@ app.post("/api/signup", async (c) => {
   const username = str(body.username).trim();
   const password = str(body.password);
   const displayName = str(body.displayName).trim() || username;
-  const email = str(body.email).trim().toLowerCase() || null;
+  const email = str(body.email).trim().toLowerCase();
   if (!USERNAME_RE.test(username)) fail(400, "Username must be 3–15 letters, numbers or underscores");
   validatePassword(password);
   if (charCount(displayName) > 50) fail(400, "Display name must be 50 characters or fewer");
-  if (email && (email.length > 254 || !EMAIL_RE.test(email))) fail(400, "That email address doesn't look right");
+  // Required, not optional: it is the only way back into an account whose
+  // password is lost, and the only address shade's own emails can reach. Without
+  // one, createShadeUser has to invent an undeliverable @cftwit.local address to
+  // satisfy shade's NOT NULL UNIQUE email column, which strands the person in
+  // both places at once.
+  if (!email) fail(400, "Enter an email address — it's the only way back into your account");
+  if (email.length > 254 || !EMAIL_RE.test(email)) fail(400, "That email address doesn't look right");
 
   const { hash, salt } = await hashPassword(password);
 
-  // One person, one id. The id comes from shade so the game character this
-  // person is about to get stays attached to the same account they use here.
-  // An existing shade account on the same email is reused rather than
-  // duplicated. If shade cannot be written to, the signup still goes ahead on a
-  // locally minted id — a social account without a game account beats no
-  // account — and the member sync reconciles it later.
-  const id =
-    (email ? await findShadeUserIdByEmail(c.env, email) : null) ??
-    (await createShadeUser(c.env, { username, email, displayName })) ??
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  // One person, one id: the id comes from shade, so the game character this
+  // person is about to get hangs off the same account they use here.
+  //
+  // An existing shade account on this address is NOT adopted. Nothing here has
+  // checked that the signer owns the address — there is no verification step in
+  // this app — so adopting would hand anyone who knows a shade member's email
+  // that member's users.id, and POST /api/game-link would then trade it for a
+  // real shade session. Refuse the signup instead, with the same message a
+  // collision here gets, so it does not reveal which side the address is on.
+  //
+  // If shade simply cannot be written to, the signup still goes ahead on a
+  // locally minted id: a social account with no game account beats no account,
+  // and the member sync reconciles it later.
+  const shadeUser = await createShadeUser(c.env, { username, email, displayName });
+  if (!shadeUser.ok && shadeUser.reason === "email-taken") {
+    fail(409, "That email is already registered");
+  }
+  const id = shadeUser.ok
+    ? shadeUser.id
+    : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
   let user: User | null;
   try {
@@ -334,6 +350,24 @@ app.post("/api/setup-password", async (c) => {
   const user = userResult.results[0] ?? fail(400, invalid);
   await startSession(c, user.id);
   return c.json({ user: publicUser(user) });
+});
+
+/**
+ * Trades this cftwit session for a one-time token that shade redeems for a shade
+ * session, so somebody who signed up here can reach the game at all. They have
+ * no shade password, and shade's emailed magic link is the only other way in.
+ *
+ * The session is the whole proof of identity: the handoff is minted for the
+ * caller's own id and there is no way to ask for anybody else's.
+ */
+app.post("/api/game-link", async (c) => {
+  const user = requireUser(c);
+  await rateLimit(c, c.env.WRITE_LIMITER, `write:${user.id}`);
+  const token = await createGameHandoff(c.env, user.id);
+  // No token means the row isn't there, so the url would bounce off shade's
+  // /login. Say so instead of handing over a link that can't work.
+  if (!token) fail(503, "Couldn't get you into .shade just now — try again in a moment");
+  return c.json({ url: `${SHADE_HANDOFF_ENDPOINT}?token=${token}` });
 });
 
 app.post("/api/logout", async (c) => {

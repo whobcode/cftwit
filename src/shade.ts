@@ -11,11 +11,20 @@
  * gamertag come from shade's own buildInitialCharacter/rollInitialCharacter,
  * and reimplementing those would put the game's balance in two places that
  * drift apart. Shade creates the character itself the first time the person
- * opens the game. All this module has to get right is the users row.
+ * opens the game. All this module has to get right is the users row — and the
+ * handoff row that lets the person actually reach the game once they have one.
  */
 
-/** shade's users.email is NOT NULL UNIQUE, so a signup with no email needs one. */
+import { newToken, sha256Hex } from "./auth";
+
+/** Backstop for shade's NOT NULL UNIQUE users.email. Signup now requires a real one. */
 const SYNTHETIC_EMAIL_DOMAIN = "cftwit.local";
+
+/** Where a handoff token is redeemed. Shade sets its own cookie and redirects into the game. */
+export const SHADE_HANDOFF_ENDPOINT = "https://shade.hwmnbn.me/api/auth/handoff";
+
+/** Long enough for one redirect, short enough that a leaked url is already dead. */
+const HANDOFF_TTL_SECONDS = 60;
 
 const randomId = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -48,17 +57,25 @@ export async function findShadeUserIdByEmail(env: Env, email: string): Promise<s
  * written. Null is not fatal to a signup: a social account without a game
  * account is worth more than no account at all, and sync reconciles later.
  */
+export type ShadeUserResult =
+  | { ok: true; id: string }
+  /** The address already belongs to a shade account. Never adopt it: see below. */
+  | { ok: false; reason: "email-taken" }
+  | { ok: false; reason: "failed" };
+
 export async function createShadeUser(
   env: Env,
-  input: { username: string; email: string | null; displayName: string },
-): Promise<string | null> {
+  input: { username: string; email: string; displayName: string },
+): Promise<ShadeUserResult> {
   const id = randomId();
 
-  // No email means no row, because the column is NOT NULL UNIQUE. The address
-  // is deliberately undeliverable and on a reserved-style domain: it exists to
-  // satisfy the constraint, and shade's own password-reset and magic-link
-  // flows will never reach it. Those people sign in here, not there.
-  const email = input.email?.trim().toLowerCase() || `${shadeUsername(input.username)}.${id.slice(0, 8)}@${SYNTHETIC_EMAIL_DOMAIN}`;
+  // Signup requires an email, so the synthetic address below should never be
+  // reached. It stays as a backstop only because the column is NOT NULL UNIQUE
+  // and an empty string would collide with the next one: a game account on an
+  // undeliverable address still beats no game account. Nothing shade emails —
+  // password reset, magic link — can reach it, which is exactly why the one
+  // caller insists on a real address instead.
+  const email = input.email.trim().toLowerCase() || `${shadeUsername(input.username)}.${id.slice(0, 8)}@${SYNTHETIC_EMAIL_DOMAIN}`;
 
   // shade's username is UNIQUE and case-sensitive while ours is NOCASE, so a
   // name free here can still collide there.
@@ -70,20 +87,66 @@ export async function createShadeUser(
       )
         .bind(id, email, username)
         .run();
-      return id;
+      return { ok: true, id };
     } catch (err) {
       const message = String(err);
       if (!message.includes("UNIQUE")) {
         console.error("shade user insert failed", message);
-        return null;
+        return { ok: false, reason: "failed" };
       }
       if (message.includes("users.email")) {
-        // Someone already holds this email there; that is the same person.
-        return await findShadeUserIdByEmail(env, email);
+        // Someone already holds this address on shade — and nothing here has
+        // checked that the person signing up owns it. cftwit never verifies an
+        // address (this insert writes email_verified = 0), so adopting that
+        // account would let anyone who knows a shade member's email sign up
+        // with it, inherit their users.id, and then mint a handoff that trades
+        // for a real shade session. That is an account takeover, not a merge.
+        // The caller refuses the signup instead.
+        return { ok: false, reason: "email-taken" };
       }
       username = `${shadeUsername(input.username).slice(0, 16)}${Math.floor(Math.random() * 10000)}`;
     }
   }
   console.error("shade user insert: could not find a free username");
-  return null;
+  return { ok: false, reason: "failed" };
+}
+
+/**
+ * Mints a one-time token that shade's GET /api/auth/handoff trades for a shade
+ * session, and returns it — or null if the row could not be written.
+ *
+ * Only the sha256 of the token is stored, so the row is worthless to anyone
+ * reading the database: redeeming needs the token itself, which only ever exists
+ * in the response to the person who asked for it. Shade hashes the same way
+ * (lib/session.ts hashToken), so the two sides agree on the lookup key.
+ *
+ * expires_at is written in CURRENT_TIMESTAMP's own format, computed by the
+ * database rather than this worker's clock, so shade can compare it in SQL
+ * ("expires_at > CURRENT_TIMESTAMP") without the two formats disagreeing.
+ */
+export async function createGameHandoff(env: Env, userId: string): Promise<string | null> {
+  const token = newToken();
+  try {
+    await env.SHADE_DB.batch([
+      // Spent and stale rows for this person, cleared on the way past so a
+      // repeatedly clicked link can't pile them up. Only ever this person's, and
+      // only ever rows that are already unredeemable.
+      env.SHADE_DB.prepare(
+        `DELETE FROM auth_handoffs
+         WHERE user_id = ?1 AND (used_at IS NOT NULL OR expires_at <= CURRENT_TIMESTAMP)`,
+      ).bind(userId),
+      env.SHADE_DB.prepare(
+        `INSERT INTO auth_handoffs (token_hash, user_id, expires_at)
+         VALUES (?1, ?2, datetime('now', ?3))`,
+      ).bind(await sha256Hex(token), userId, `+${HANDOFF_TTL_SECONDS} seconds`),
+    ]);
+    return token;
+  } catch (err) {
+    // Either shade is unreachable, or this account has no users row there to
+    // point at — a signup whose shade write failed falls back to a locally
+    // minted id, and the foreign key refuses it. Neither can be papered over
+    // with a url that won't redeem.
+    console.error("shade handoff insert failed", String(err));
+    return null;
+  }
 }

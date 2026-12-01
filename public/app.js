@@ -2,6 +2,7 @@ const app = document.getElementById("app");
 const nav = document.getElementById("nav");
 const MAX_CHARS = 280;
 const MAX_DM_CHARS = 1000;
+const SHADE_HOME = "https://shade.hwmnbn.me/";
 
 let me = null;
 let renderSeq = 0;
@@ -67,6 +68,7 @@ const ICONS = {
   bell: '<path d="M6 8.5a6 6 0 1 1 12 0c0 6.5 3 8 3 8H3s3-1.5 3-8"/><path d="M10 20a2 2 0 0 0 4 0"/>',
   mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/>',
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  shade: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/>',
   login: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/>',
   reply: '<path d="M21 11.5a8.5 8.5 0 0 1-12.4 7.6L3.5 20.5l1.4-4.6A8.5 8.5 0 1 1 21 11.5z"/>',
   heart: '<path d="M12 20.5s-7.5-4.6-9.6-9.3A5.2 5.2 0 0 1 12 6.4a5.2 5.2 0 0 1 9.6 4.8c-2.1 4.7-9.6 9.3-9.6 9.3z"/>',
@@ -189,6 +191,15 @@ function renderNav() {
       h("span", { class: "label" }, label),
       count ? h("span", { class: "count-badge", "aria-label": `${count} unread` }, count > 99 ? "99+" : String(count)) : null,
     );
+  // Not a data-link: the game lives on another host and needs a token minted
+  // first. The href is the fallback for a middle-click or a failed fetch.
+  const gameLink = () =>
+    h(
+      "a",
+      { href: SHADE_HOME, title: "Enter .shade", onclick: enterShade },
+      icon("shade"),
+      h("span", { class: "label" }, "Enter .shade"),
+    );
   nav.replaceChildren(
     ...(me
       ? [
@@ -198,6 +209,7 @@ function renderNav() {
           link("/notifications", "bell", "Alerts", badges.notifications),
           link("/messages", "mail", "Messages", badges.messages),
           link(`/u/${me.username}`, "user", "Profile"),
+          gameLink(),
         ]
       : [
           link("/", "home", "Home"),
@@ -207,6 +219,24 @@ function renderNav() {
         ]),
   );
   renderRailExtra();
+}
+
+/**
+ * Trades this session for a one-time token and follows it into the game, where
+ * it buys a shade session. People who signed up here have no shade password, so
+ * this is their way in.
+ */
+async function enterShade(e) {
+  // Leave modified clicks and middle-clicks to the browser, so the href
+  // still opens the game in a new tab.
+  if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  try {
+    const { url } = await api("/api/game-link", { method: "POST" });
+    location.assign(url);
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 // ---------- desktop rails ----------
@@ -1035,7 +1065,14 @@ function authView(mode) {
       autocapitalize: "none",
       spellcheck: "false",
     }),
-    signup && field("Email (optional, private — lets you log in with it)", { type: "email", name: "email", maxlength: "254", autocomplete: "email" }),
+    signup &&
+      field("Email (private — lets you log in with it, and is the only way back in)", {
+        type: "email",
+        name: "email",
+        required: true,
+        maxlength: "254",
+        autocomplete: "email",
+      }),
     field("Password", {
       type: "password",
       name: "password",
