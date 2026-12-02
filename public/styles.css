@@ -307,8 +307,13 @@ textarea {
   width: 100%;
   font: inherit;
   color: var(--text);
-  background: var(--raised);
-  border: 1px solid transparent;
+  /* --bg, not --raised: the identity pass gave .card a --raised background, so
+     a --raised field on a card is the same colour as the card and the input
+     disappears — which is exactly what happened to the login form. Recessed
+     against the surface it sits on, with a real border rather than a
+     transparent one, so the field is visible before it is focused. */
+  background: var(--bg);
+  border: 1px solid var(--border);
   border-radius: 10px;
   padding: 9px 12px;
   transition: border-color 0.15s, background-color 0.15s;
