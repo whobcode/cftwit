@@ -10,7 +10,7 @@ import { sendSignInLink } from "./mail";
 import { MEDIA_KEY_RE, sniffImage } from "./media";
 import { postNews } from "./news";
 import { canMessage, createTweet, MAX_TWEET_CHARS, setFollow, setLike, tweetLength } from "./social";
-import { createGameHandoff, createShadeUser, SHADE_HANDOFF_ENDPOINT } from "./shade";
+import { createGameHandoff, createShadeUser, findShadeUserIdByEmail, SHADE_HANDOFF_ENDPOINT } from "./shade";
 import { syncMembers } from "./sync";
 
 type User = { id: string; username: string; display_name: string; bio: string };
@@ -197,6 +197,159 @@ app.use("/api/*", async (c, next) => {
 });
 
 // ---------- auth ----------
+
+/** A provisioning link is redirected to immediately; it does not sit in an inbox. */
+const LOGIN_HANDOFF_TTL = 120;
+
+/**
+ * Mints a one-time token that GET /api/auth/handoff trades for a session here.
+ * Only its hash is stored, so the row is worthless to anyone reading the table.
+ */
+async function createLoginHandoff(c: Ctx, userId: string): Promise<string> {
+  const token = newToken();
+  await c.env.DB.prepare(
+    `INSERT INTO login_handoffs (token_hash, user_id, expires_at) VALUES (?1, ?2, unixepoch() + ?3)`,
+  )
+    .bind(await sha256Hex(token), userId, LOGIN_HANDOFF_TTL)
+    .run();
+  return token;
+}
+
+/** Constant-time compare of two secrets of any length. */
+async function secretMatches(given: string, expected: string): Promise<boolean> {
+  const [a, b] = await Promise.all([sha256Hex(given), sha256Hex(expected)]);
+  const ab = new TextEncoder().encode(a);
+  const bb = new TextEncoder().encode(b);
+  return ab.byteLength === bb.byteLength && crypto.subtle.timingSafeEqual(ab, bb);
+}
+
+/** A username this app will accept, derived from whatever the caller offered. */
+function provisionUsername(raw: string): string {
+  let t = (raw || "").replace(/[^A-Za-z0-9_]/g, "").slice(0, 15);
+  while (t.length < 3) t += "0";
+  return t;
+}
+
+/**
+ * Create a member on behalf of another app, and hand back a link that signs
+ * them in. The caller proves itself with PROVISION_SECRET; the person never
+ * types anything here.
+ *
+ * Idempotent on the email: calling twice for the same address returns the same
+ * account with a fresh link, rather than refusing or duplicating.
+ *
+ * Unlike the public signup, this DOES adopt an existing shade account on the
+ * same address. Signup refuses that, because nothing there has checked the
+ * signer owns the address and adopting would be an account takeover. Here the
+ * caller holds the provisioning secret and is vouching for the address, which
+ * is the whole point of the endpoint — the person arrives already verified by
+ * whatever app signed them up.
+ */
+app.post("/api/provision", async (c) => {
+  const expected = c.env.PROVISION_SECRET;
+  if (!expected) fail(503, "Provisioning is not configured");
+
+  const offered = (c.req.header("authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!offered || !(await secretMatches(offered, expected))) fail(401, "Not authorized");
+
+  const body = await readJson(c);
+  const email = str(body.email).trim().toLowerCase();
+  if (!email || email.length > 254 || !EMAIL_RE.test(email)) fail(400, "A valid email is required");
+
+  const displayName = str(body.displayName).trim().slice(0, 50) || email.split("@")[0];
+
+  // Already here? Hand back the same account rather than making a second one.
+  let user = await c.env.DB.prepare(
+    `SELECT id, username, display_name, bio FROM users WHERE email = ?1`,
+  )
+    .bind(email)
+    .first<User>();
+
+  if (!user) {
+    // The shade account comes first so both sides share one id, and so the
+    // game character this person is about to get hangs off the same account.
+    const existingShadeId = await findShadeUserIdByEmail(c.env, email);
+    const base = provisionUsername(str(body.username) || email.split("@")[0]);
+
+    let username = base;
+    let id = existingShadeId;
+    for (let attempt = 0; attempt < 10 && !id; attempt++) {
+      const made = await createShadeUser(c.env, { username, email, displayName });
+      if (made.ok) { id = made.id; break; }
+      if (made.reason === "email-taken") { id = await findShadeUserIdByEmail(c.env, email); break; }
+      username = provisionUsername(`${base.slice(0, 11)}${Math.floor(Math.random() * 10000)}`);
+    }
+    // No shade account is survivable — the person still gets a social account,
+    // and the member sync reconciles it later.
+    id ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+
+    // A password nobody knows. They sign in by link; "Email me a sign-in link"
+    // lets them set one of their own whenever they want.
+    const { hash, salt } = await hashPassword(newToken());
+
+    for (let attempt = 0; attempt < 10 && !user; attempt++) {
+      try {
+        user = await c.env.DB.prepare(
+          `INSERT INTO users (id, username, display_name, email, password_hash, password_salt)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id, username, display_name, bio`,
+        )
+          .bind(id, username, displayName, email, hash, salt)
+          .first<User>();
+      } catch (err) {
+        const message = String(err);
+        if (!message.includes("UNIQUE")) throw err;
+        if (message.includes("users.email")) {
+          // Raced with another provision for the same address.
+          user = await c.env.DB.prepare(
+            `SELECT id, username, display_name, bio FROM users WHERE email = ?1`,
+          ).bind(email).first<User>();
+          break;
+        }
+        username = provisionUsername(`${base.slice(0, 11)}${Math.floor(Math.random() * 10000)}`);
+      }
+    }
+  }
+
+  // onError turns this into a 500; fail() is for statuses the caller can act on.
+  if (!user) throw new Error("provision: could not create or find the account");
+
+  const token = await createLoginHandoff(c, user.id);
+  return c.json({
+    user: publicUser(user),
+    loginUrl: `${new URL(c.req.url).origin}/api/auth/handoff?token=${token}`,
+  }, 201);
+});
+
+/**
+ * Redeem a provisioning link: trade the one-time token for a session here and
+ * drop the person on the timeline.
+ *
+ * The claim is one statement. Single use and expiry both sit in its WHERE and
+ * RETURNING only yields a row if the claim won, so two requests racing on one
+ * token cannot both get a session. Expiry is compared in SQL against
+ * unixepoch(), the same clock that wrote it.
+ */
+app.get("/api/auth/handoff", async (c) => {
+  const origin = new URL(c.req.url).origin;
+  const token = c.req.query("token") || "";
+  if (!token) return c.redirect(`${origin}/login`, 302);
+
+  const claimed = await c.env.DB.prepare(
+    `UPDATE login_handoffs SET used_at = unixepoch()
+     WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > unixepoch()
+     RETURNING user_id`,
+  )
+    .bind(await sha256Hex(token))
+    .first<{ user_id: string }>();
+
+  if (!claimed) return c.redirect(`${origin}/login`, 302);
+
+  await startSession(c, claimed.user_id);
+  c.executionCtx.waitUntil(
+    c.env.DB.prepare(`DELETE FROM login_handoffs WHERE used_at IS NOT NULL OR expires_at <= unixepoch()`).run(),
+  );
+  return c.redirect(`${origin}/`, 302);
+});
 
 app.post("/api/signup", async (c) => {
   await rateLimit(c, c.env.AUTH_LIMITER, "auth");
