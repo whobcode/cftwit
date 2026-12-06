@@ -37,7 +37,11 @@
   "ai": { "binding": "AI" },
   // Cloudflare Email Sending. MAIL_FROM's domain must be onboarded under Email > Email Sending.
   "send_email": [{ "name": "EMAIL" }],
-  "vars": { "MAIL_FROM": "cftwit@hwmnbn.me" },
+  // signin@hwmnbn.me, the address whobmonopoly already sends its sign-in
+  // links from. Same purpose, and on the one domain onboarded under Email
+  // Sending — a sender on any other domain fails with
+  // E_SENDER_DOMAIN_NOT_CONFIGURED, which this app logs rather than surfaces.
+  "vars": { "MAIL_FROM": "signin@hwmnbn.me" },
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "cftwit-media" }],
   "ratelimits": [
     { "name": "AUTH_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
