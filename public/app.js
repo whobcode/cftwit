@@ -1083,12 +1083,29 @@ function authView(mode) {
     }),
     error,
     submit,
-    !signup && h("p", { class: "hint" }, h("a", { href: "/forgot", "data-link": true }, "Forgot your password, or never set one? Email me a sign-in link")),
+    // A real second option rather than a sentence. For most of the people
+    // arriving here it is the ONLY way in: everyone imported from 8hues or
+    // shade who signed up there with Google, a phone or a passkey has no
+    // password to type, and anyone provisioned by another app was never given
+    // one either. Burying that in a hint under the form asked them to read
+    // their way out of a locked door.
+    !signup &&
+      h(
+        "a",
+        { class: "btn ghost", href: "/forgot", "data-link": true, style: "width:100%;margin-top:4px" },
+        "Email me a sign-in link",
+      ),
     !signup &&
       h(
         "p",
         { class: "hint" },
-        "On 8hues or shade? You already have an account: log in with that email and password. Signed up there with Google or a phone? Use the email link above.",
+        "Use that if you have forgotten your password, never set one, or signed up with Google, a phone or a passkey. It signs you in and lets you set a password.",
+      ),
+    !signup &&
+      h(
+        "p",
+        { class: "hint" },
+        "On 8hues or shade? You already have an account here — log in with that same email and password.",
       ),
     h(
       "p",
