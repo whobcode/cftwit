@@ -1045,6 +1045,19 @@ function authView(mode) {
           const data = Object.fromEntries(new FormData(form));
           me = (await api(`/api/${mode}`, { method: "POST", json: data })).user;
           refreshBadges();
+          // Arrived from the game? Go back there rather than dropping them on
+          // the timeline to hunt for the way in. The handoff is what turns this
+          // session into a shade one; if it cannot be minted, the timeline is a
+          // perfectly good place to land.
+          if (new URLSearchParams(location.search).get("next") === "game") {
+            try {
+              const { url } = await api("/api/game-link", { method: "POST" });
+              location.href = url;
+              return;
+            } catch (err) {
+              console.error("game handoff failed", err);
+            }
+          }
           navigate("/");
         } catch (err) {
           showError(error, err);
