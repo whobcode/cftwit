@@ -150,3 +150,78 @@ export async function createGameHandoff(env: Env, userId: string): Promise<strin
     return null;
   }
 }
+
+// ---------- account settings made here ----------
+
+/** Where cftwit asks shade to delete an account. Reached over the SHADE service binding. */
+const SHADE_DELETE_ENDPOINT = "https://shade.hwmnbn.me/api/auth/handoff/delete-account";
+
+/** How shade's deleted_accounts (its migration 0036) stores an address. Shade hashes the same way. */
+export function deletedEmailHash(email: string): Promise<string> {
+  return sha256Hex(email.trim().toLowerCase());
+}
+
+/** Hashes of every deleted address, or null if they can't be read: callers must not import blind. */
+export async function deletedEmailHashes(env: Env): Promise<Set<string> | null> {
+  try {
+    const { results } = await env.SHADE_DB.prepare(`SELECT email_hash FROM deleted_accounts`).all<{ email_hash: string }>();
+    return new Set(results.map((r) => r.email_hash));
+  } catch (err) {
+    console.error("deleted_accounts read failed", String(err));
+    return null;
+  }
+}
+
+/** hex -> shade's native "salt.bytes:hash.bytes" form (dot-separated decimals). */
+function toShadePasswordHash(hashHex: string, saltHex: string): string {
+  const decimals = (hex: string) => (hex.match(/../g) ?? []).map((b) => parseInt(b, 16)).join(".");
+  return `${decimals(saltHex)}:${decimals(hashHex)}`;
+}
+
+/**
+ * Puts a password just set here into shade too, and signs the person out of the
+ * game everywhere. Shade's Log in page sends people here now, but its
+ * POST /api/auth/login still answers, so a password changed only here would
+ * leave the old one opening the game. Both sides use PBKDF2-SHA256 at 100k
+ * iterations, so only the encoding changes.
+ *
+ * Not fatal: the password here is the one that matters, and a failure is logged.
+ */
+export async function setShadePassword(env: Env, userId: string, hashHex: string, saltHex: string): Promise<void> {
+  try {
+    await env.SHADE_DB.batch([
+      env.SHADE_DB.prepare(`UPDATE users SET password_hash = ?1 WHERE id = ?2`).bind(toShadePasswordHash(hashHex, saltHex), userId),
+      env.SHADE_DB.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(userId),
+    ]);
+  } catch (err) {
+    console.error("shade password update failed", String(err));
+  }
+}
+
+/**
+ * Deletes the person's game account, with everything shade keeps for it, and
+ * returns whether it is gone. True as well when there was none to delete.
+ *
+ * Shade does the deleting (KV, R2 and the cascading users row are its own, and
+ * the rules for them should live in one place). It is asked with a handoff
+ * token minted for this person, the same proof that signs them into the game,
+ * so the endpoint accepts nothing that couldn't already get a session there.
+ */
+export async function deleteShadeAccount(env: Env, userId: string): Promise<boolean> {
+  try {
+    const exists = await env.SHADE_DB.prepare(`SELECT 1 AS found FROM users WHERE id = ?1`).bind(userId).first();
+    if (!exists) return true;
+    const token = await createGameHandoff(env, userId);
+    if (!token) return false;
+    const res = await env.SHADE.fetch(SHADE_DELETE_ENDPOINT, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (!res.ok) console.error("shade account deletion refused", res.status, await res.text().catch(() => ""));
+    return res.ok;
+  } catch (err) {
+    console.error("shade account deletion failed", String(err));
+    return false;
+  }
+}

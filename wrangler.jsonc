@@ -43,6 +43,10 @@
   // E_SENDER_DOMAIN_NOT_CONFIGURED, which this app logs rather than surfaces.
   "vars": { "MAIL_FROM": "signin@hwmnbn.me" },
   "r2_buckets": [{ "binding": "MEDIA", "bucket_name": "cftwit-media" }],
+  // The game's worker, for deleting a person's game account along with their
+  // account here (src/shade.ts deleteShadeAccount). Server to server, so the
+  // request never leaves Cloudflare.
+  "services": [{ "binding": "SHADE", "service": "shade-me" }],
   "ratelimits": [
     { "name": "AUTH_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
     { "name": "WRITE_LIMITER", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } }

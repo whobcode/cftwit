@@ -161,6 +161,7 @@ const routes = [
   [/^\/u\/([A-Za-z0-9_]{1,15})$/, profileView],
   [/^\/t\/(\d{1,15})$/, threadView],
   [/^\/setup$/, setupView],
+  [/^\/settings$/, settingsView],
 ];
 
 function navigate(path) {
@@ -269,6 +270,7 @@ function renderRailExtra() {
         "div",
         { class: "menu" },
         h("a", { href: `/u/${me.username}`, "data-link": true }, "View profile"),
+        h("a", { href: "/settings", "data-link": true }, "Settings"),
         h("button", { type: "button", onclick: logout }, `Log out @${me.username}`),
       ),
     ),
@@ -469,7 +471,8 @@ async function render() {
 
 function requireLogin() {
   if (me) return null;
-  return h("p", { class: "empty" }, h("a", { href: "/login", "data-link": true }, "Log in"), " to see this page.");
+  const back = `/login?next=${encodeURIComponent(location.pathname)}`;
+  return h("p", { class: "empty" }, h("a", { href: back, "data-link": true }, "Log in"), " to see this page.");
 }
 
 // ---------- components ----------
@@ -1049,7 +1052,8 @@ function authView(mode) {
           // the timeline to hunt for the way in. The handoff is what turns this
           // session into a shade one; if it cannot be minted, the timeline is a
           // perfectly good place to land.
-          if (new URLSearchParams(location.search).get("next") === "game") {
+          const next = new URLSearchParams(location.search).get("next") || "";
+          if (next === "game") {
             try {
               const { url } = await api("/api/game-link", { method: "POST" });
               location.href = url;
@@ -1058,7 +1062,9 @@ function authView(mode) {
               console.error("game handoff failed", err);
             }
           }
-          navigate("/");
+          // A page on this site that sent them to log in, such as /settings.
+          // Paths only, never another host.
+          navigate(/^\/(?![/\\])/.test(next) ? next : "/");
         } catch (err) {
           showError(error, err);
           submit.disabled = false;
@@ -1163,6 +1169,111 @@ function forgotView() {
   );
 }
 
+// ---------- settings ----------
+
+/** Password and account deletion. shade.hwmnbn.me/settings sends people here. */
+async function settingsView() {
+  const gate = requireLogin();
+  if (gate) return gate;
+  const account = await api("/api/account");
+  const pw = (name, autocomplete) =>
+    h("input", { type: "password", name, required: true, minlength: "8", maxlength: "128", autocomplete });
+  const forgot = h("a", { href: "/forgot", "data-link": true }, "Email me a sign-in link");
+
+  // Change password
+  const current = pw("currentPassword", "current-password");
+  const next = pw("newPassword", "new-password");
+  const confirm = pw("confirmPassword", "new-password");
+  const pwError = h("p", { class: "error", role: "alert", hidden: true });
+  const pwDone = h("p", { class: "hint ok", role: "status", hidden: true }, "Password changed. You're signed out everywhere else.");
+  const pwSubmit = h("button", { class: "btn", type: "submit" }, "Change password");
+  const pwForm = h(
+    "form",
+    {
+      class: "card form",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        pwError.hidden = pwDone.hidden = true;
+        if (next.value !== confirm.value) return showError(pwError, new Error("The new passwords don't match"));
+        pwSubmit.disabled = true;
+        try {
+          await api("/api/password", { method: "POST", json: { currentPassword: current.value, newPassword: next.value } });
+          pwForm.reset();
+          pwDone.hidden = false;
+        } catch (err) {
+          showError(pwError, err);
+        } finally {
+          pwSubmit.disabled = false;
+        }
+      },
+    },
+    h("h2", null, "Change password"),
+    h("label", null, "Current password", current),
+    h("label", null, "New password", next),
+    h("label", null, "New password again", confirm),
+    pwError,
+    pwSubmit,
+    pwDone,
+    h("p", { class: "hint" }, "Never had one, or forgotten it? ", forgot, " lets you choose a new one."),
+  );
+
+  // Delete account
+  const delPassword = h("input", { type: "password", name: "password", required: true, maxlength: "128", autocomplete: "current-password" });
+  const typed = h("input", { type: "text", name: "confirm", required: true, autocomplete: "off", autocapitalize: "characters", spellcheck: "false", placeholder: "DELETE" });
+  const delError = h("p", { class: "error", role: "alert", hidden: true });
+  const delSubmit = h("button", { class: "btn danger", type: "submit", disabled: true }, "Delete my account");
+  typed.addEventListener("input", () => (delSubmit.disabled = typed.value !== "DELETE"));
+  const delForm = h(
+    "form",
+    {
+      class: "card form danger-zone",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        delError.hidden = true;
+        if (typed.value !== "DELETE") return;
+        delSubmit.disabled = true;
+        delSubmit.textContent = "Deleting…";
+        try {
+          await api("/api/me", { method: "DELETE", json: { password: delPassword.value } });
+          me = null;
+          badges = { notifications: 0, messages: 0 };
+          navigate("/");
+          toast("Your account has been deleted.");
+        } catch (err) {
+          showError(delError, err);
+          delSubmit.disabled = false;
+          delSubmit.textContent = "Delete my account";
+        }
+      },
+    },
+    h("h2", null, "Delete account"),
+    h(
+      "p",
+      { class: "hint" },
+      "Permanently deletes your account here and your .shade game account: your profile, posts, likes, follows, messages, " +
+        "game characters, uploaded pictures and saved voice conversations. Replies under your posts go with them. This can't be undone.",
+    ),
+    h("label", null, "Password", delPassword),
+    h("label", null, "Type DELETE to confirm", typed),
+    delError,
+    delSubmit,
+  );
+
+  return h(
+    "section",
+    null,
+    h("h1", null, "Settings"),
+    h(
+      "div",
+      { class: "card settings-account" },
+      h("div", null, h("span", { class: "muted small" }, "Username"), h("b", null, `@${account.username}`)),
+      h("div", null, h("span", { class: "muted small" }, "Email"), h("b", null, account.email || "None")),
+    ),
+    pwForm,
+    delForm,
+  );
+}
+
 async function profileView(username) {
   const { profile } = await api(`/api/users/${username}`);
   const isMe = me?.username === profile.username;
@@ -1209,6 +1320,7 @@ async function profileView(username) {
     );
     actions.append(
       h("button", { type: "button", class: "btn ghost", onclick: () => (editForm.hidden = !editForm.hidden) }, "Edit profile"),
+      h("a", { class: "btn ghost", href: "/settings", "data-link": true }, "Settings"),
       h("button", { type: "button", class: "btn ghost", onclick: logout }, "Log out"),
     );
   } else {

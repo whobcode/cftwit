@@ -1548,3 +1548,40 @@ textarea {
     background: var(--raised);
   }
 }
+
+/* ---------- settings ---------- */
+
+.form h2 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+.settings-account {
+  display: grid;
+  gap: 10px;
+  max-width: 400px;
+  margin: 24px auto 0;
+}
+.settings-account div {
+  display: grid;
+  gap: 2px;
+}
+.hint.ok {
+  color: var(--accent);
+}
+.card.danger-zone {
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+}
+.btn.danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.btn.danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+@media (max-width: 440px) {
+  .settings-account {
+    margin: 16px 16px 0;
+  }
+}

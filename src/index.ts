@@ -10,7 +10,15 @@ import { sendSignInLink } from "./mail";
 import { MEDIA_KEY_RE, sniffImage } from "./media";
 import { postNews } from "./news";
 import { canMessage, createTweet, MAX_TWEET_CHARS, setFollow, setLike, tweetLength } from "./social";
-import { createGameHandoff, createShadeUser, findShadeUserIdByEmail, SHADE_HANDOFF_ENDPOINT } from "./shade";
+import {
+  createGameHandoff,
+  createShadeUser,
+  deletedEmailHash,
+  deleteShadeAccount,
+  findShadeUserIdByEmail,
+  setShadePassword,
+  SHADE_HANDOFF_ENDPOINT,
+} from "./shade";
 import { syncMembers } from "./sync";
 
 type User = { id: string; username: string; display_name: string; bio: string };
@@ -568,6 +576,108 @@ app.patch("/api/me", async (c) => {
     .bind(displayName, bio, user.id)
     .run();
   return c.json({ user: { username: user.username, displayName, bio } });
+});
+
+// ---------- account settings ----------
+//
+// The /settings page. Changing the password and deleting the account both ask
+// for the current password: a session left open on someone else's screen
+// should not be enough to lock the owner out or erase them. Anyone who doesn't
+// know theirs (imported members often never had one) gets it from "Email me a
+// sign-in link", which lets them choose one.
+
+async function checkPassword(c: Ctx, userId: string, password: string) {
+  const row = await c.env.DB.prepare(`SELECT password_hash, password_salt FROM users WHERE id = ?1`)
+    .bind(userId)
+    .first<{ password_hash: string | null; password_salt: string | null }>();
+  const ok =
+    row?.password_hash && row.password_salt
+      ? await verifyPassword(password.slice(0, 128), row.password_hash, row.password_salt)
+      : false;
+  if (!ok) fail(403, "That password isn't right");
+}
+
+app.get("/api/account", async (c) => {
+  const user = requireUser(c);
+  const row = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?1`).bind(user.id).first<{ email: string | null }>();
+  return c.json({ username: user.username, email: row?.email ?? null });
+});
+
+app.post("/api/password", async (c) => {
+  const user = requireUser(c);
+  await rateLimit(c, c.env.AUTH_LIMITER, "auth");
+  const body = await readJson(c);
+  await checkPassword(c, user.id, str(body.currentPassword));
+  const password = str(body.newPassword);
+  validatePassword(password);
+
+  const { hash, salt } = await hashPassword(password);
+  const keep = await sha256Hex(getCookie(c, SESSION_COOKIE) ?? "");
+  await c.env.DB.batch([
+    // Chosen here, so it stops following the 8hues/shade password.
+    c.env.DB.prepare(`UPDATE users SET password_hash = ?1, password_salt = ?2, pw_synced = 0 WHERE id = ?3`).bind(
+      hash,
+      salt,
+      user.id,
+    ),
+    // Signed out everywhere else; this browser stays in.
+    c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2`).bind(user.id, keep),
+    c.env.DB.prepare(`DELETE FROM password_setups WHERE user_id = ?1`).bind(user.id),
+    c.env.DB.prepare(`DELETE FROM login_handoffs WHERE user_id = ?1`).bind(user.id),
+  ]);
+  await setShadePassword(c.env, user.id, hash, salt);
+  return c.json({ ok: true });
+});
+
+app.delete("/api/me", async (c) => {
+  const user = requireUser(c);
+  await rateLimit(c, c.env.AUTH_LIMITER, "auth");
+  const body = await readJson(c);
+  await checkPassword(c, user.id, str(body.password));
+
+  // The game account goes first. If it can't, nothing is deleted: half an
+  // account, with the half that's left unreachable from here, is worse than
+  // asking them to try again.
+  if (!(await deleteShadeAccount(c.env, user.id))) {
+    fail(503, "Couldn't delete your .shade account just now, so nothing was deleted. Try again in a moment.");
+  }
+
+  const account = await c.env.DB.prepare(`SELECT email FROM users WHERE id = ?1`).bind(user.id).first<{ email: string | null }>();
+  // Every post the cascade will take: theirs, and the replies under them.
+  const { results: media } = await c.env.DB.prepare(
+    `WITH RECURSIVE doomed(id) AS (
+       SELECT id FROM tweets WHERE user_id = ?1
+       UNION SELECT t.id FROM tweets t JOIN doomed d ON t.reply_to = d.id
+     )
+     SELECT media_key FROM tweets WHERE id IN (SELECT id FROM doomed) AND media_key IS NOT NULL`,
+  )
+    .bind(user.id)
+    .all<{ media_key: string }>();
+
+  if (account?.email) {
+    // So neither member sync brings them back from 8hues. Shade wrote its own
+    // copy of the address already; this covers an address that differs.
+    try {
+      await c.env.SHADE_DB.prepare(`INSERT OR IGNORE INTO deleted_accounts (email_hash) VALUES (?1)`)
+        .bind(await deletedEmailHash(account.email))
+        .run();
+    } catch (err) {
+      console.error("deleted_accounts write failed", String(err));
+    }
+  }
+  // Sessions, posts, follows, likes, messages, notifications and links all cascade.
+  await c.env.DB.prepare(`DELETE FROM users WHERE id = ?1`).bind(user.id).run();
+
+  const keys = media.map((m) => m.media_key);
+  if (keys.length) {
+    c.executionCtx.waitUntil(
+      (async () => {
+        for (let i = 0; i < keys.length; i += 1000) await c.env.MEDIA.delete(keys.slice(i, i + 1000));
+      })().catch((err) => console.error("media cleanup failed", String(err))),
+    );
+  }
+  deleteCookie(c, SESSION_COOKIE, { path: "/" });
+  return c.json({ ok: true });
 });
 
 // ---------- timelines ----------

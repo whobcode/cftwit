@@ -9,6 +9,8 @@
 // 100k iterations, the same as cftwit, so only the encoding is converted and
 // members sign in with the password they already use.
 
+import { deletedEmailHash, deletedEmailHashes } from "./shade";
+
 type Source = "8hues" | "shade";
 
 type Member = {
@@ -201,6 +203,9 @@ export async function syncMembers(env: Env) {
   ]);
   if (!huesResult && !shadeResult) throw new Error("member sync: both sources failed");
   const shadeIds = await shadeIdsByEmail(env);
+  // Addresses whose owners deleted their account. Unreadable means nobody is
+  // imported this tick, rather than risk bringing someone back.
+  const deleted = await deletedEmailHashes(env);
   const hues = huesResult ?? [];
   const shade = shadeResult ?? [];
   const loadedSources = new Set<Source>([...(huesResult?.length ? ["8hues" as const] : []), ...(shadeResult?.length ? ["shade" as const] : [])]);
@@ -226,6 +231,7 @@ export async function syncMembers(env: Env) {
     }
     // Someone already holds this email here (a native signup, or the other source).
     if (takenEmails.has(m.email) || inserts.length >= MAX_IMPORTS_PER_TICK) continue;
+    if (!deleted || deleted.has(await deletedEmailHash(m.email))) continue;
     takenEmails.add(m.email);
 
     const usable = Boolean(m.hash && m.salt);
