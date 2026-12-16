@@ -196,6 +196,26 @@ app.use("/api/*", async (c, next) => {
   await next();
 });
 
+// ---------- redirects in from shade.hwmnbn.me ----------
+//
+// shade-me's old social pages (/profile/me, /settings, /u/:id) now send people
+// here. It only knows ids and its own session, and usernames here can differ
+// from shade's (imported members get a fresh one), so it hands over the shared
+// id and this side picks the username. Under /api/* because that is where the
+// worker runs first and the session is read; these are navigations, not JSON.
+
+app.get("/api/go/me", (c) => {
+  const user = c.get("user");
+  return c.redirect(user ? `/u/${encodeURIComponent(user.username)}` : "/login", 302);
+});
+
+app.get("/api/go/user/:id", async (c) => {
+  const row = await c.env.DB.prepare(`SELECT username FROM users WHERE id = ?1 AND activated = 1`)
+    .bind(c.req.param("id"))
+    .first<{ username: string }>();
+  return c.redirect(row ? `/u/${encodeURIComponent(row.username)}` : "/", 302);
+});
+
 // ---------- auth ----------
 
 /** A provisioning link is redirected to immediately; it does not sit in an inbox. */
