@@ -156,10 +156,10 @@ async function shadeMembers(env: Env): Promise<Member[]> {
  * would otherwise end up with one id here and a different one in shade, leaving
  * their game character attached to neither.
  *
- * A failure here is not fatal — ids are minted locally instead, and a later
- * tick can still adopt the shade id for anyone imported in the meantime.
+ * Null if it can't be read. An id is for good once it's given out, so nobody new
+ * is imported from 8hues until it can be; the next tick tries again.
  */
-async function shadeIdsByEmail(env: Env): Promise<Map<string, string>> {
+async function shadeIdsByEmail(env: Env): Promise<Map<string, string> | null> {
   try {
     const { results } = await env.SHADE_DB.prepare(
       `SELECT id, lower(trim(email)) AS email FROM users WHERE email IS NOT NULL AND email <> ''`,
@@ -167,7 +167,7 @@ async function shadeIdsByEmail(env: Env): Promise<Map<string, string>> {
     return new Map(results.map((r) => [r.email, String(r.id)]));
   } catch (err) {
     console.error("member sync: shade id lookup failed", String(err));
-    return new Map();
+    return null;
   }
 }
 
@@ -232,15 +232,17 @@ export async function syncMembers(env: Env) {
     // Someone already holds this email here (a native signup, or the other source).
     if (takenEmails.has(m.email) || inserts.length >= MAX_IMPORTS_PER_TICK) continue;
     if (!deleted || deleted.has(await deletedEmailHash(m.email))) continue;
+    if (m.source === "8hues" && !shadeIds) continue;
     takenEmails.add(m.email);
 
     const usable = Boolean(m.hash && m.salt);
-    // A shade member already has an id in the shared space; an 8hues member who
-    // also exists in shade adopts theirs by email. Only someone shade has never
-    // seen gets a freshly minted one.
-    const sharedId = m.source === "shade" ? m.sourceId : (shadeIds.get(m.email) ?? null);
+    // A shade member already has an id in the shared space, and an 8hues member
+    // who also exists in shade adopts theirs by email. Someone shade hasn't seen
+    // yet gets their 8hues id, because that is the id shade's own 8hues sync will
+    // give them. Minting one here would leave them unable to get into the game.
+    const sharedId = m.source === "shade" ? m.sourceId : (shadeIds?.get(m.email) ?? m.sourceId);
     inserts.push({
-      id: sharedId ?? toHex(crypto.getRandomValues(new Uint8Array(16))),
+      id: sharedId,
       username: uniqueUsername(usernameBase(m.handle, m.email), takenUsernames),
       display_name: [...(m.handle.trim() || m.email.split("@")[0])].slice(0, 50).join(""),
       email: m.email,
