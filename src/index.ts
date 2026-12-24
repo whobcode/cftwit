@@ -517,7 +517,7 @@ app.post("/api/setup-password", async (c) => {
   if (!claimed) fail(400, invalid);
 
   const { hash, salt } = await hashPassword(password);
-  const [, , , userResult] = await c.env.DB.batch<User>([
+  const [, , , , userResult] = await c.env.DB.batch<User & { email: string | null }>([
     // A password chosen here stops following the 8hues/shade password.
     c.env.DB.prepare(`UPDATE users SET password_hash = ?1, password_salt = ?2, pw_synced = 0 WHERE id = ?3`).bind(
       hash,
@@ -526,9 +526,13 @@ app.post("/api/setup-password", async (c) => {
     ),
     c.env.DB.prepare(`DELETE FROM password_setups WHERE user_id = ?1`).bind(claimed.user_id),
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(claimed.user_id),
-    c.env.DB.prepare(`SELECT id, username, display_name, bio FROM users WHERE id = ?1`).bind(claimed.user_id),
+    c.env.DB.prepare(`DELETE FROM login_handoffs WHERE user_id = ?1`).bind(claimed.user_id),
+    c.env.DB.prepare(`SELECT id, username, display_name, bio, email FROM users WHERE id = ?1`).bind(claimed.user_id),
   ]);
   const user = userResult.results[0] ?? fail(400, invalid);
+  // The game too, or the forgotten password would go on working there. The link was
+  // sent to this address (or an admin gave it to them), so the address is theirs.
+  await setShadePassword(c.env, user.id, hash, salt, user.email);
   await startSession(c, user.id);
   return c.json({ user: publicUser(user) });
 });

@@ -185,13 +185,33 @@ function toShadePasswordHash(hashHex: string, saltHex: string): string {
  * leave the old one opening the game. Both sides use PBKDF2-SHA256 at 100k
  * iterations, so only the encoding changes.
  *
+ * Some members who came through 8hues have a different users.id on shade, and
+ * for them the id alone finds nobody. Pass provenEmail, and the shade account on
+ * that address is updated as well, but only when the person has shown the address
+ * is theirs (they opened a link sent to it). cftwit doesn't verify addresses at
+ * signup, so anything less would let someone set another person's game password.
+ *
  * Not fatal: the password here is the one that matters, and a failure is logged.
  */
-export async function setShadePassword(env: Env, userId: string, hashHex: string, saltHex: string): Promise<void> {
+export async function setShadePassword(
+  env: Env,
+  userId: string,
+  hashHex: string,
+  saltHex: string,
+  provenEmail: string | null = null,
+): Promise<void> {
+  const email = provenEmail?.trim().toLowerCase() || null;
+  const theirs = `SELECT id FROM users WHERE id = ?1 OR lower(trim(email)) = ?2`;
   try {
     await env.SHADE_DB.batch([
-      env.SHADE_DB.prepare(`UPDATE users SET password_hash = ?1 WHERE id = ?2`).bind(toShadePasswordHash(hashHex, saltHex), userId),
-      env.SHADE_DB.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(userId),
+      env.SHADE_DB.prepare(`UPDATE users SET password_hash = ?3 WHERE id IN (${theirs})`).bind(
+        userId,
+        email,
+        toShadePasswordHash(hashHex, saltHex),
+      ),
+      env.SHADE_DB.prepare(`DELETE FROM sessions WHERE user_id IN (${theirs})`).bind(userId, email),
+      // A handoff minted a moment ago would trade for a fresh session.
+      env.SHADE_DB.prepare(`DELETE FROM auth_handoffs WHERE user_id IN (${theirs})`).bind(userId, email),
     ]);
   } catch (err) {
     console.error("shade password update failed", String(err));
