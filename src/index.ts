@@ -243,6 +243,21 @@ async function createLoginHandoff(c: Ctx, userId: string): Promise<string> {
   return token;
 }
 
+/**
+ * Drops any provisioning links a person hasn't used, when their password changes.
+ *
+ * Kept out of the batch that sets the password, and not fatal: the links die in
+ * LOGIN_HANDOFF_TTL seconds anyway, and a database that hasn't had migration 0006
+ * has no such table, which would otherwise undo the password change itself.
+ */
+async function clearLoginHandoffs(c: Ctx, userId: string): Promise<void> {
+  try {
+    await c.env.DB.prepare(`DELETE FROM login_handoffs WHERE user_id = ?1`).bind(userId).run();
+  } catch (err) {
+    console.error("login handoff cleanup failed", String(err));
+  }
+}
+
 /** Constant-time compare of two secrets of any length. */
 async function secretMatches(given: string, expected: string): Promise<boolean> {
   const [a, b] = await Promise.all([sha256Hex(given), sha256Hex(expected)]);
@@ -517,7 +532,7 @@ app.post("/api/setup-password", async (c) => {
   if (!claimed) fail(400, invalid);
 
   const { hash, salt } = await hashPassword(password);
-  const [, , , userResult] = await c.env.DB.batch<User>([
+  const [, , , userResult] = await c.env.DB.batch<User & { email: string | null }>([
     // A password chosen here stops following the 8hues/shade password.
     c.env.DB.prepare(`UPDATE users SET password_hash = ?1, password_salt = ?2, pw_synced = 0 WHERE id = ?3`).bind(
       hash,
@@ -526,9 +541,13 @@ app.post("/api/setup-password", async (c) => {
     ),
     c.env.DB.prepare(`DELETE FROM password_setups WHERE user_id = ?1`).bind(claimed.user_id),
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(claimed.user_id),
-    c.env.DB.prepare(`SELECT id, username, display_name, bio FROM users WHERE id = ?1`).bind(claimed.user_id),
+    c.env.DB.prepare(`SELECT id, username, display_name, bio, email FROM users WHERE id = ?1`).bind(claimed.user_id),
   ]);
   const user = userResult.results[0] ?? fail(400, invalid);
+  await clearLoginHandoffs(c, user.id);
+  // The game too, or the forgotten password would go on working there. The link was
+  // sent to this address (or an admin gave it to them), so the address is theirs.
+  await setShadePassword(c.env, user.id, hash, salt, user.email);
   await startSession(c, user.id);
   return c.json({ user: publicUser(user) });
 });
@@ -623,8 +642,8 @@ app.post("/api/password", async (c) => {
     // Signed out everywhere else; this browser stays in.
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2`).bind(user.id, keep),
     c.env.DB.prepare(`DELETE FROM password_setups WHERE user_id = ?1`).bind(user.id),
-    c.env.DB.prepare(`DELETE FROM login_handoffs WHERE user_id = ?1`).bind(user.id),
   ]);
+  await clearLoginHandoffs(c, user.id);
   await setShadePassword(c.env, user.id, hash, salt);
   return c.json({ ok: true });
 });

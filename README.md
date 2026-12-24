@@ -64,7 +64,7 @@ A cron runs every 5 minutes (offset from shade's quarter-hour cron):
 
 ## Email sign-in links
 
-"Email me a sign-in link" on the login page sends a one-time link (valid one hour) from `MAIL_FROM` (cftwit@hwmnbn.me). This covers forgotten passwords and members imported without one. **hwmnbn.me must be onboarded under Email → Email Sending in the Cloudflare dashboard** before these emails deliver; until then sends fail and are logged.
+"Email me a sign-in link" on the login page sends a one-time link (valid one hour) from `MAIL_FROM` (cftwit@hwmnbn.me). This covers forgotten passwords and members imported without one. Choosing a password this way also sets it for the game and signs the person out there. **hwmnbn.me must be onboarded under Email → Email Sending in the Cloudflare dashboard** before these emails deliver; until then sends fail and are logged.
 
 ## Layout
 
