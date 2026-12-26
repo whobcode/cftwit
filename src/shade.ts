@@ -65,9 +65,12 @@ export type ShadeUserResult =
 
 export async function createShadeUser(
   env: Env,
-  input: { username: string; email: string; displayName: string },
+  input: { username: string; email: string; displayName: string; hash?: string; salt?: string },
 ): Promise<ShadeUserResult> {
   const id = randomId();
+  // The game has its own log-in form, so it needs the password too. It only ever goes on
+  // a row this call creates, never on one that was already there. Null without one.
+  const passwordHash = input.hash && input.salt ? toShadePasswordHash(input.hash, input.salt) : null;
 
   // Signup requires an email, so the synthetic address below should never be
   // reached. It stays as a backstop only because the column is NOT NULL UNIQUE
@@ -83,9 +86,9 @@ export async function createShadeUser(
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       await env.SHADE_DB.prepare(
-        `INSERT INTO users (id, email, username, email_verified) VALUES (?1, ?2, ?3, 0)`,
+        `INSERT INTO users (id, email, username, email_verified, password_hash) VALUES (?1, ?2, ?3, 0, ?4)`,
       )
-        .bind(id, email, username)
+        .bind(id, email, username, passwordHash)
         .run();
       return { ok: true, id };
     } catch (err) {
