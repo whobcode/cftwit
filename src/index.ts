@@ -17,6 +17,7 @@ import {
   deleteShadeAccount,
   findShadeUserIdByEmail,
   setShadePassword,
+  undoShadeUser,
   SHADE_HANDOFF_ENDPOINT,
 } from "./shade";
 import { syncMembers } from "./sync";
@@ -412,6 +413,11 @@ app.post("/api/signup", async (c) => {
   if (!email) fail(400, "Enter an email address — it's the only way back into your account");
   if (email.length > 254 || !EMAIL_RE.test(email)) fail(400, "That email address doesn't look right");
 
+  // Asked before anything is written, because the game account below is made first.
+  if (await c.env.DB.prepare(`SELECT 1 AS found FROM users WHERE username = ?1`).bind(username).first()) {
+    fail(409, "That username is taken");
+  }
+
   const { hash, salt } = await hashPassword(password);
 
   // One person, one id: the id comes from shade, so the game character this
@@ -444,6 +450,9 @@ app.post("/api/signup", async (c) => {
       .bind(id, username, displayName, email, hash, salt)
       .first<User>();
   } catch (err) {
+    // Left behind, the game account would hold on to this address, and trying again
+    // with another username would be refused as already registered.
+    if (shadeUser.ok) await undoShadeUser(c.env, shadeUser.id);
     const msg = String(err);
     if (msg.includes("users.email")) fail(409, "That email is already registered");
     if (msg.includes("UNIQUE")) fail(409, "That username is taken");

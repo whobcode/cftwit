@@ -115,6 +115,20 @@ export async function createShadeUser(
 }
 
 /**
+ * Takes back a game account createShadeUser has only just made, for a sign-up that then
+ * failed here. Only for an id from that call: nobody has used the account yet, so there is
+ * nothing else to clear, and unlike deleteShadeAccount this must not mark the address as
+ * deleted, because the person is about to try again with it.
+ */
+export async function undoShadeUser(env: Env, id: string): Promise<void> {
+  try {
+    await env.SHADE_DB.prepare(`DELETE FROM users WHERE id = ?1`).bind(id).run();
+  } catch (err) {
+    console.error("shade user undo failed", String(err));
+  }
+}
+
+/**
  * Mints a one-time token that shade's GET /api/auth/handoff trades for a shade
  * session, and returns it — or null if the row could not be written.
  *
