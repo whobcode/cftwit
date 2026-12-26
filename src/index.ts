@@ -427,7 +427,7 @@ app.post("/api/signup", async (c) => {
   // If shade simply cannot be written to, the signup still goes ahead on a
   // locally minted id: a social account with no game account beats no account,
   // and the member sync reconciles it later.
-  const shadeUser = await createShadeUser(c.env, { username, email, displayName });
+  const shadeUser = await createShadeUser(c.env, { username, email, displayName, hash, salt });
   if (!shadeUser.ok && shadeUser.reason === "email-taken") {
     fail(409, "That email is already registered");
   }
