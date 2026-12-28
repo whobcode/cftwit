@@ -50,13 +50,49 @@ function timeAgo(unix) {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: sameYear ? undefined : "numeric" });
 }
 
-function avatar(username, large, asSpan) {
-  const hue = hueOf(username);
-  const cls = "avatar" + (large ? " lg" : "");
+// Shrink a picture in the browser before it is uploaded. Nothing resizes images
+// server-side, so without this a 5 MB phone photo becomes a 5 MB download for
+// every visitor to the profile. GIFs are left alone: re-encoding kills the
+// animation, and the 5 MB server limit still applies to them.
+async function shrinkImage(file, maxDim) {
+  if (!/^image\/(jpeg|png|webp)$/.test(file.type)) return file;
+  let bitmap = null;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+  if (scale === 1 && file.size <= 512 * 1024) {
+    bitmap.close?.();
+    return file;
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close?.();
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+  return blob && blob.size < file.size ? new File([blob], "upload.jpg", { type: "image/jpeg" }) : file;
+}
+
+// Takes the user object so it can show their picture; a bare username still
+// works and falls back to the initial, so no call site can break by passing one.
+function asUser(u) {
+  if (typeof u === "string") return { username: u, avatarUrl: null, headerUrl: null };
+  return u || { username: "?", avatarUrl: null, headerUrl: null };
+}
+
+function avatar(user, large, asSpan) {
+  const u = asUser(user);
+  const cls = "avatar" + (large ? " lg" : "") + (u.avatarUrl ? " has-img" : "");
+  const inner = u.avatarUrl
+    ? h("img", { src: u.avatarUrl, alt: "", loading: "lazy", decoding: "async" })
+    : u.username[0];
   const el = asSpan
-    ? h("span", { class: cls, "aria-hidden": "true" }, username[0])
-    : h("a", { class: cls, href: `/u/${username}`, "data-link": true, "aria-hidden": "true", tabindex: "-1" }, username[0]);
-  el.style.setProperty("--hue", hue);
+    ? h("span", { class: cls, "aria-hidden": "true" }, inner)
+    : h("a", { class: cls, href: `/u/${u.username}`, "data-link": true, "aria-hidden": "true", tabindex: "-1" }, inner);
+  el.style.setProperty("--hue", hueOf(u.username));
   return el;
 }
 
@@ -96,9 +132,14 @@ function hueOf(username) {
   return hue;
 }
 
-function cover(username) {
-  const el = h("div", { class: "cover", "aria-hidden": "true" });
-  el.style.setProperty("--hue", hueOf(username));
+function cover(user) {
+  const u = asUser(user);
+  const el = h(
+    "div",
+    { class: "cover" + (u.headerUrl ? " has-img" : ""), "aria-hidden": "true" },
+    u.headerUrl ? h("img", { src: u.headerUrl, alt: "", decoding: "async" }) : null,
+  );
+  el.style.setProperty("--hue", hueOf(u.username));
   return el;
 }
 
@@ -262,7 +303,7 @@ function renderRailExtra() {
       h(
         "summary",
         { "aria-label": "Account menu", title: `@${me.username}` },
-        avatar(me.username, false, true),
+        avatar(me, false, true),
         h("span", { class: "who" }, h("b", null, me.displayName), h("span", null, `@${me.username}`)),
         icon("more"),
       ),
@@ -407,7 +448,7 @@ async function renderSide() {
             h(
               "li",
               null,
-              avatar(u.username),
+              avatar(u),
               h(
                 "div",
                 { class: "person" },
@@ -541,7 +582,7 @@ function composer({ replyTo, placeholder = "What's happening?", onPosted }) {
         }
       },
     },
-    me && avatar(me.username),
+    me && avatar(me),
     h(
       "div",
       { class: "composer-main" },
@@ -608,7 +649,7 @@ function postCard(t, { focus = false, onDeleted } = {}) {
   const card = h(
     "article",
     { class: "post" + (focus ? " focus" : "") },
-    avatar(t.author.username),
+    avatar(t.author),
     h(
       "div",
       { class: "post-main" },
@@ -815,7 +856,7 @@ async function exploreView() {
             h(
               "li",
               null,
-              avatar(u.username),
+              avatar(u),
               h(
                 "div",
                 { class: "person" },
@@ -879,7 +920,7 @@ async function notificationsView() {
                 href: n.tweetId ? `/t/${n.tweetId}` : `/u/${n.actor.username}`,
                 "data-link": true,
               },
-              avatar(n.actor.username),
+              avatar(n.actor),
               h(
                 "div",
                 null,
@@ -925,7 +966,7 @@ async function inboxView() {
             h(
               "a",
               { class: "row-item conversation" + (c.unread ? " unread" : ""), href: `/messages/${c.with.username}`, "data-link": true },
-              avatar(c.with.username),
+              avatar(c.with),
               h(
                 "div",
                 { class: "conv-text" },
@@ -1018,7 +1059,7 @@ async function conversationView(username) {
     h(
       "div",
       { class: "conv-head" },
-      avatar(data.with.username),
+      avatar(data.with),
       h("div", null, h("b", null, data.with.displayName), kindBadge(data.with.kind), h("div", { class: "muted" }, `@${data.with.username}`)),
     ),
     data.with.kind === "ai" && h("p", { class: "muted small" }, "This is an AI persona. Replies are written by AI and can be wrong."),
@@ -1282,11 +1323,53 @@ async function profileView(username) {
   const bio = h("p", { class: "bio", hidden: !profile.bio }, profile.bio);
 
   const actions = h("div", { class: "row" });
+  let coverEl = cover(profile);
+  let avatarEl = avatar(profile, true);
   let editForm = null;
   if (isMe) {
     const error = h("p", { class: "error", role: "alert", hidden: true });
     const nameInput = h("input", { type: "text", name: "displayName", required: true, maxlength: "50", value: profile.displayName });
     const bioInput = h("textarea", { name: "bio", rows: "3", maxlength: "160" }, profile.bio);
+
+    // Pictures. Each input keeps its chosen file until the form is saved; the
+    // little preview is a local object URL, revoked when it is replaced.
+    const picked = { avatar: null, header: null };
+    const previewUrls = {};
+    const makePicker = (which, label, hint) => {
+      const preview = h("span", { class: `pick-preview ${which}`, hidden: true });
+      const clear = h(
+        "button",
+        {
+          type: "button",
+          class: "btn ghost small",
+          hidden: !(which === "avatar" ? profile.avatarUrl : profile.headerUrl),
+          onclick: () => {
+            picked[which] = "clear";
+            input.value = "";
+            preview.replaceChildren();
+            preview.hidden = true;
+          },
+        },
+        "Remove",
+      );
+      const input = h("input", {
+        type: "file",
+        accept: "image/jpeg,image/png,image/gif,image/webp",
+        onchange: async () => {
+          const file = input.files && input.files[0];
+          if (!file) return;
+          picked[which] = await shrinkImage(file, which === "avatar" ? 400 : 1500);
+          if (previewUrls[which]) URL.revokeObjectURL(previewUrls[which]);
+          previewUrls[which] = URL.createObjectURL(picked[which]);
+          preview.replaceChildren(h("img", { src: previewUrls[which], alt: "" }));
+          preview.hidden = false;
+          clear.hidden = false;
+        },
+      });
+      return h("label", null, label, input, h("span", { class: "pick-hint" }, hint), h("div", { class: "pick-row" }, preview, clear));
+    };
+    const avatarPicker = makePicker("avatar", "Profile picture", "Square looks best. JPEG, PNG, GIF or WebP, up to 5 MB.");
+    const headerPicker = makePicker("header", "Header photo", "Wide — about 3:1. Shown across the top of your profile.");
     editForm = h(
       "form",
       {
@@ -1296,12 +1379,38 @@ async function profileView(username) {
           e.preventDefault();
           error.hidden = true;
           try {
-            const { user } = await api("/api/me", { method: "PATCH", json: { displayName: nameInput.value, bio: bioInput.value } });
+            const touched = picked.avatar || picked.header;
+            let user;
+            if (touched) {
+              const form = new FormData();
+              form.set("displayName", nameInput.value);
+              form.set("bio", bioInput.value);
+              for (const which of ["avatar", "header"]) {
+                if (picked[which] === "clear") form.set(which === "avatar" ? "clearAvatar" : "clearHeader", "1");
+                else if (picked[which]) form.set(which, picked[which]);
+              }
+              ({ user } = await api("/api/me", { method: "PATCH", form }));
+            } else {
+              ({ user } = await api("/api/me", { method: "PATCH", json: { displayName: nameInput.value, bio: bioInput.value } }));
+            }
             me = user;
             renderNav();
             name.textContent = user.displayName;
             bio.textContent = user.bio;
             bio.hidden = !user.bio;
+            // Swap the picture elements in place, so a save shows immediately
+            // without a reload.
+            const shown = { username: profile.username, avatarUrl: user.avatarUrl, headerUrl: user.headerUrl };
+            const freshCover = cover(shown);
+            const freshAvatar = avatar(shown, true);
+            coverEl.replaceWith(freshCover);
+            avatarEl.replaceWith(freshAvatar);
+            coverEl = freshCover;
+            avatarEl = freshAvatar;
+            profile.avatarUrl = user.avatarUrl;
+            profile.headerUrl = user.headerUrl;
+            picked.avatar = null;
+            picked.header = null;
             editForm.hidden = true;
           } catch (err) {
             showError(error, err);
@@ -1310,6 +1419,8 @@ async function profileView(username) {
       },
       h("label", null, "Display name", nameInput),
       h("label", null, "Bio", bioInput),
+      avatarPicker,
+      headerPicker,
       error,
       h(
         "div",
@@ -1335,8 +1446,8 @@ async function profileView(username) {
     h(
       "div",
       { class: "profile" },
-      cover(profile.username),
-      h("div", { class: "profile-top" }, avatar(profile.username, true), actions),
+      coverEl,
+      h("div", { class: "profile-top" }, avatarEl, actions),
       h("div", { class: "name-row" }, name, kindBadge(profile.kind)),
       h("div", { class: "handle" }, `@${profile.username}`),
       bio,

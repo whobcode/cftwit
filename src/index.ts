@@ -22,7 +22,7 @@ import {
 } from "./shade";
 import { syncMembers } from "./sync";
 
-type User = { id: string; username: string; display_name: string; bio: string };
+type User = { id: string; username: string; display_name: string; bio: string; avatar_key: string | null; header_key: string | null };
 type AppEnv = { Bindings: Env; Variables: { user: User | null } };
 type Ctx = Context<AppEnv>;
 
@@ -38,6 +38,7 @@ type TweetRow = {
   username: string;
   display_name: string;
   kind: string;
+  avatar_key: string | null;
   like_count: number;
   reply_count: number;
   liked: number;
@@ -55,7 +56,7 @@ const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]+\.[^\s@]{2,}$/;
 // ?1 is always the viewer's user id (0 when logged out).
 const TWEET_COLUMNS = `
   t.id, t.user_id, t.body, t.media_key, t.reply_to, t.link_url, t.link_title, t.created_at,
-  u.username, u.display_name, u.kind,
+  u.username, u.display_name, u.kind, u.avatar_key,
   (SELECT COUNT(*) FROM likes l WHERE l.tweet_id = t.id) AS like_count,
   (SELECT COUNT(*) FROM tweets r WHERE r.reply_to = t.id) AS reply_count,
   EXISTS (SELECT 1 FROM likes l WHERE l.tweet_id = t.id AND l.user_id = ?1) AS liked`;
@@ -103,17 +104,26 @@ async function rateLimit(c: Ctx, limiter: RateLimit, scope: string) {
   if (!success) fail(429, "Too many requests, slow down");
 }
 
-const publicUser = (u: User) => ({ username: u.username, displayName: u.display_name, bio: u.bio });
+/** An R2 object key as the path the client fetches it from, or null when there is no picture. */
+const mediaUrl = (key: string | null | undefined) => (key ? `/media/${key}` : null);
+
+const publicUser = (u: User) => ({
+  username: u.username,
+  displayName: u.display_name,
+  bio: u.bio,
+  avatarUrl: mediaUrl(u.avatar_key),
+  headerUrl: mediaUrl(u.header_key),
+});
 
 function toTweet(r: TweetRow) {
   return {
     id: r.id,
     body: r.body,
-    mediaUrl: r.media_key ? `/media/${r.media_key}` : null,
+    mediaUrl: mediaUrl(r.media_key),
     link: r.link_url ? { url: r.link_url, title: r.link_title ?? r.link_url } : null,
     replyTo: r.reply_to,
     createdAt: r.created_at,
-    author: { username: r.username, displayName: r.display_name, kind: r.kind },
+    author: { username: r.username, displayName: r.display_name, kind: r.kind, avatarUrl: mediaUrl(r.avatar_key) },
     likeCount: r.like_count,
     replyCount: r.reply_count,
     liked: Boolean(r.liked),
@@ -194,7 +204,7 @@ app.use("/api/*", async (c, next) => {
   let user: User | null = null;
   if (token) {
     user = await c.env.DB.prepare(
-      `SELECT u.id, u.username, u.display_name, u.bio
+      `SELECT u.id, u.username, u.display_name, u.bio, u.avatar_key, u.header_key
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?1 AND s.expires_at > unixepoch() AND u.kind = 'human'`,
     )
@@ -304,7 +314,7 @@ app.post("/api/provision", async (c) => {
 
   // Already here? Hand back the same account rather than making a second one.
   let user = await c.env.DB.prepare(
-    `SELECT id, username, display_name, bio FROM users WHERE email = ?1`,
+    `SELECT id, username, display_name, bio, avatar_key, header_key FROM users WHERE email = ?1`,
   )
     .bind(email)
     .first<User>();
@@ -335,7 +345,7 @@ app.post("/api/provision", async (c) => {
       try {
         user = await c.env.DB.prepare(
           `INSERT INTO users (id, username, display_name, email, password_hash, password_salt)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id, username, display_name, bio`,
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id, username, display_name, bio, avatar_key, header_key`,
         )
           .bind(id, username, displayName, email, hash, salt)
           .first<User>();
@@ -345,7 +355,7 @@ app.post("/api/provision", async (c) => {
         if (message.includes("users.email")) {
           // Raced with another provision for the same address.
           user = await c.env.DB.prepare(
-            `SELECT id, username, display_name, bio FROM users WHERE email = ?1`,
+            `SELECT id, username, display_name, bio, avatar_key, header_key FROM users WHERE email = ?1`,
           ).bind(email).first<User>();
           break;
         }
@@ -445,7 +455,7 @@ app.post("/api/signup", async (c) => {
   try {
     user = await c.env.DB.prepare(
       `INSERT INTO users (id, username, display_name, email, password_hash, password_salt)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id, username, display_name, bio`,
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING id, username, display_name, bio, avatar_key, header_key`,
     )
       .bind(id, username, displayName, email, hash, salt)
       .first<User>();
@@ -470,7 +480,7 @@ app.post("/api/login", async (c) => {
   const byEmail = login.includes("@");
   const password = str(body.password).slice(0, 128);
   const row = await c.env.DB.prepare(
-    `SELECT id, username, display_name, bio, password_hash, password_salt FROM users
+    `SELECT id, username, display_name, bio, avatar_key, header_key, password_hash, password_salt FROM users
      WHERE ${byEmail ? "email" : "username"} = ?1 AND kind = 'human'`,
   )
     .bind(byEmail ? login.toLowerCase() : login)
@@ -550,7 +560,7 @@ app.post("/api/setup-password", async (c) => {
     ),
     c.env.DB.prepare(`DELETE FROM password_setups WHERE user_id = ?1`).bind(claimed.user_id),
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?1`).bind(claimed.user_id),
-    c.env.DB.prepare(`SELECT id, username, display_name, bio, email FROM users WHERE id = ?1`).bind(claimed.user_id),
+    c.env.DB.prepare(`SELECT id, username, display_name, bio, avatar_key, header_key, email FROM users WHERE id = ?1`).bind(claimed.user_id),
   ]);
   const user = userResult.results[0] ?? fail(400, invalid);
   await clearLoginHandoffs(c, user.id);
@@ -593,18 +603,98 @@ app.get("/api/me", (c) => {
   return c.json({ user: user ? publicUser(user) : null });
 });
 
-app.patch("/api/me", async (c) => {
-  const user = requireUser(c);
-  const body = await readJson(c);
-  const displayName = str(body.displayName).trim();
-  const bio = str(body.bio).trim();
-  if (!displayName || charCount(displayName) > 50) fail(400, "Display name must be 1–50 characters");
-  if (charCount(bio) > 160) fail(400, "Bio must be 160 characters or fewer");
-  await c.env.DB.prepare(`UPDATE users SET display_name = ?1, bio = ?2 WHERE id = ?3`)
-    .bind(displayName, bio, user.id)
-    .run();
-  return c.json({ user: { username: user.username, displayName, bio } });
-});
+/**
+ * Store one uploaded picture in R2 and return its key.
+ *
+ * The browser's content-type is never believed: the bytes are sniffed, exactly
+ * as a tweet's image is, so a .jpg that is really something else is refused.
+ */
+async function putPicture(c: Ctx, file: File, what: string): Promise<string> {
+  if (file.size > MAX_IMAGE_BYTES) fail(413, `Your ${what} is too large — 5 MB is the limit`);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const kind = sniffImage(bytes);
+  if (!kind) fail(400, "Only JPEG, PNG, GIF and WebP images are supported");
+  const key = `${crypto.randomUUID()}.${kind.ext}`;
+  await c.env.MEDIA.put(key, bytes, { httpMetadata: { contentType: kind.type } });
+  return key;
+}
+
+// Editing the profile. Sends multipart when there is a picture and JSON when
+// there isn't, so changing only a name or bio stays a plain JSON request.
+app.patch(
+  "/api/me",
+  bodyLimit({ maxSize: 2 * MAX_IMAGE_BYTES + 64 * 1024, onError: (c) => c.json({ error: "Upload is too large" }, 413) }),
+  async (c) => {
+    const user = requireUser(c);
+    const multipart = (c.req.header("content-type") ?? "").includes("multipart/form-data");
+
+    let displayName: string;
+    let bio: string;
+    let avatar: File | null = null;
+    let header: File | null = null;
+    let clearAvatar = false;
+    let clearHeader = false;
+
+    if (multipart) {
+      await rateLimit(c, c.env.WRITE_LIMITER, `write:${user.id}`);
+      const form = await c.req.parseBody();
+      displayName = str(form.displayName).trim();
+      bio = str(form.bio).trim();
+      avatar = form.avatar instanceof File && form.avatar.size > 0 ? form.avatar : null;
+      header = form.header instanceof File && form.header.size > 0 ? form.header : null;
+      clearAvatar = str(form.clearAvatar) === "1";
+      clearHeader = str(form.clearHeader) === "1";
+    } else {
+      const body = await readJson(c);
+      displayName = str(body.displayName).trim();
+      bio = str(body.bio).trim();
+    }
+
+    if (!displayName || charCount(displayName) > 50) fail(400, "Display name must be 1–50 characters");
+    if (charCount(bio) > 160) fail(400, "Bio must be 160 characters or fewer");
+
+    // Uploaded before the row is touched, so a failed upload changes nothing.
+    const newAvatarKey = avatar ? await putPicture(c, avatar, "profile picture") : null;
+    let newHeaderKey: string | null = null;
+    try {
+      newHeaderKey = header ? await putPicture(c, header, "header photo") : null;
+    } catch (err) {
+      if (newAvatarKey) c.executionCtx.waitUntil(c.env.MEDIA.delete(newAvatarKey));
+      throw err;
+    }
+
+    const avatarKey = newAvatarKey ?? (clearAvatar ? null : user.avatar_key);
+    const headerKey = newHeaderKey ?? (clearHeader ? null : user.header_key);
+
+    try {
+      await c.env.DB.prepare(`UPDATE users SET display_name = ?1, bio = ?2, avatar_key = ?3, header_key = ?4 WHERE id = ?5`)
+        .bind(displayName, bio, avatarKey, headerKey, user.id)
+        .run();
+    } catch (err) {
+      for (const key of [newAvatarKey, newHeaderKey]) if (key) c.executionCtx.waitUntil(c.env.MEDIA.delete(key));
+      throw err;
+    }
+
+    // Only once the row points at the new picture: the replaced object is now
+    // unreferenced, and deleting it earlier would blank the profile on failure.
+    for (const [before, after] of [
+      [user.avatar_key, avatarKey],
+      [user.header_key, headerKey],
+    ]) {
+      if (before && before !== after) c.executionCtx.waitUntil(c.env.MEDIA.delete(before));
+    }
+
+    return c.json({
+      user: {
+        username: user.username,
+        displayName,
+        bio,
+        avatarUrl: mediaUrl(avatarKey),
+        headerUrl: mediaUrl(headerKey),
+      },
+    });
+  },
+);
 
 // ---------- account settings ----------
 //
@@ -696,7 +786,11 @@ app.delete("/api/me", async (c) => {
   // Sessions, posts, follows, likes, messages, notifications and links all cascade.
   await c.env.DB.prepare(`DELETE FROM users WHERE id = ?1`).bind(user.id).run();
 
-  const keys = media.map((m) => m.media_key);
+  // Their pictures go with their posts' images, or they sit in R2 forever with
+  // no row left pointing at them.
+  const keys = [...media.map((m) => m.media_key), user.avatar_key, user.header_key].filter(
+    (k): k is string => Boolean(k),
+  );
   if (keys.length) {
     c.executionCtx.waitUntil(
       (async () => {
@@ -792,7 +886,7 @@ app.get("/api/trending", async (c) => {
 app.get("/api/suggestions", async (c) => {
   const viewer = viewerId(c);
   const { results } = await c.env.DB.prepare(
-    `SELECT u.username, u.display_name, u.bio, u.kind,
+    `SELECT u.username, u.display_name, u.bio, u.kind, u.avatar_key,
             (SELECT COUNT(*) FROM follows WHERE followee_id = u.id) AS followers
      FROM users u
      WHERE u.activated = 1 AND u.id != ?1
@@ -801,9 +895,9 @@ app.get("/api/suggestions", async (c) => {
      ORDER BY random() LIMIT 6`,
   )
     .bind(viewer)
-    .all<{ username: string; display_name: string; bio: string; kind: string; followers: number }>();
+    .all<{ username: string; display_name: string; bio: string; kind: string; avatar_key: string | null; followers: number }>();
   return c.json({
-    users: results.map((u) => ({ username: u.username, displayName: u.display_name, bio: u.bio, kind: u.kind })),
+    users: results.map((u) => ({ username: u.username, displayName: u.display_name, bio: u.bio, kind: u.kind, avatarUrl: mediaUrl(u.avatar_key) })),
   });
 });
 
@@ -894,7 +988,7 @@ app.delete("/api/tweets/:id/like", (c) => likeRoute(c, false));
 
 app.get("/api/users/:username", async (c) => {
   const row = await c.env.DB.prepare(
-    `SELECT u.id, u.username, u.display_name, u.bio, u.kind, u.created_at,
+    `SELECT u.id, u.username, u.display_name, u.bio, u.kind, u.created_at, u.avatar_key, u.header_key,
             (SELECT COUNT(*) FROM follows WHERE followee_id = u.id) AS followers,
             (SELECT COUNT(*) FROM follows WHERE follower_id = u.id) AS following,
             (SELECT COUNT(*) FROM tweets  WHERE user_id = u.id)     AS posts,
@@ -909,6 +1003,8 @@ app.get("/api/users/:username", async (c) => {
       bio: string;
       kind: string;
       created_at: number;
+      avatar_key: string | null;
+      header_key: string | null;
       followers: number;
       following: number;
       posts: number;
@@ -923,6 +1019,8 @@ app.get("/api/users/:username", async (c) => {
       bio: row.bio,
       kind: row.kind,
       createdAt: row.created_at,
+      avatarUrl: mediaUrl(row.avatar_key),
+      headerUrl: mediaUrl(row.header_key),
       followers: row.followers,
       following: row.following,
       posts: row.posts,
@@ -968,7 +1066,7 @@ app.get("/api/badges", async (c) => {
 app.get("/api/notifications", async (c) => {
   const user = requireUser(c);
   const { results } = await c.env.DB.prepare(
-    `SELECT n.id, n.type, n.created_at, n.read, n.tweet_id, a.username, a.display_name, a.kind,
+    `SELECT n.id, n.type, n.created_at, n.read, n.tweet_id, a.username, a.display_name, a.kind, a.avatar_key,
             substr(t.body, 1, 160) AS snippet
      FROM notifications n JOIN users a ON a.id = n.actor_id LEFT JOIN tweets t ON t.id = n.tweet_id
      WHERE n.user_id = ?1 ORDER BY n.id DESC LIMIT 60`,
@@ -983,6 +1081,7 @@ app.get("/api/notifications", async (c) => {
       username: string;
       display_name: string;
       kind: string;
+      avatar_key: string | null;
       snippet: string | null;
     }>();
   return c.json({
@@ -993,7 +1092,7 @@ app.get("/api/notifications", async (c) => {
       read: Boolean(n.read),
       tweetId: n.tweet_id,
       snippet: n.snippet,
-      actor: { username: n.username, displayName: n.display_name, kind: n.kind },
+      actor: { username: n.username, displayName: n.display_name, kind: n.kind, avatarUrl: mediaUrl(n.avatar_key) },
     })),
   });
 });
@@ -1015,7 +1114,7 @@ app.get("/api/messages", async (c) => {
        FROM messages WHERE sender_id = ?1 OR recipient_id = ?1
      ),
      latest AS (SELECT other, max(id) AS id FROM mine GROUP BY other)
-     SELECT m.body, m.created_at, m.sender_id = ?1 AS from_me, u.username, u.display_name, u.kind,
+     SELECT m.body, m.created_at, m.sender_id = ?1 AS from_me, u.username, u.display_name, u.kind, u.avatar_key,
             (SELECT COUNT(*) FROM messages x WHERE x.sender_id = m.other AND x.recipient_id = ?1 AND x.read_at IS NULL) AS unread
      FROM latest l JOIN mine m ON m.id = l.id JOIN users u ON u.id = m.other
      ORDER BY m.id DESC LIMIT 50`,
@@ -1028,11 +1127,12 @@ app.get("/api/messages", async (c) => {
       username: string;
       display_name: string;
       kind: string;
+      avatar_key: string | null;
       unread: number;
     }>();
   return c.json({
     conversations: results.map((r) => ({
-      with: { username: r.username, displayName: r.display_name, kind: r.kind },
+      with: { username: r.username, displayName: r.display_name, kind: r.kind, avatarUrl: mediaUrl(r.avatar_key) },
       last: { body: r.body, createdAt: r.created_at, fromMe: Boolean(r.from_me) },
       unread: r.unread,
     })),

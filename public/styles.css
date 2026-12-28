@@ -1585,3 +1585,77 @@ textarea {
     margin: 16px 16px 0;
   }
 }
+
+/* ---------- profile pictures and header photos ----------
+   The generated hue gradient stays the fallback for anyone without a picture;
+   these rules only take over once there is an image to show. */
+.avatar.has-img {
+  background: var(--raised);
+  box-shadow: none;
+  overflow: hidden;
+}
+.avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+.cover {
+  overflow: hidden;
+}
+.cover.has-img {
+  background: var(--raised);
+}
+.cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* The big profile avatar keeps its ring against the cover behind it: the
+   has-img rule above clears the inset outline, which would otherwise show
+   through at the edge, and this puts the separating ring back. */
+.avatar.lg.has-img {
+  box-shadow: 0 0 0 4px var(--bg);
+}
+
+/* The picker's own preview, so the crop is visible before saving. */
+.pick-preview.avatar img,
+.pick-preview img {
+  display: block;
+  object-fit: cover;
+  border: 1px solid var(--border);
+}
+.pick-preview.avatar img {
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+}
+.pick-preview.header img {
+  width: 132px;
+  height: 44px;
+  border-radius: 8px;
+}
+.btn.small {
+  padding: 4px 10px;
+  font-size: 13px;
+}
+
+/* .row pushes its children right, which left the Remove button stranded on the
+   far side of the form. The picker gets its own left-aligned row. */
+.pick-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-start;
+}
+.pick-row:empty {
+  display: none;
+}
+.pick-hint {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
